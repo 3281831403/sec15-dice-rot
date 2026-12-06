@@ -82,7 +82,7 @@ def run_chain(document, policy="strict"):
         raise ValueError(ERROR)
     try:
         layers = document["layers"]
-        if not isinstance(layers, list) or not 1 <= len(layers) <= MAX_LAYERS * 2:
+        if not isinstance(layers, list) or not 1 <= len(layers) <= MAX_LAYERS:
             raise ValueError(ERROR)
         parsed = []
         for position, layer in enumerate(layers):
@@ -92,6 +92,8 @@ def run_chain(document, policy="strict"):
             if set(layer) != expected:
                 raise ValueError(ERROR)
             index = _uint(layer["index"], 0, 255)
+            if index != position:
+                raise ValueError(ERROR)
             parsed.append(
                 {
                     "index": index,
@@ -110,44 +112,47 @@ def run_chain(document, policy="strict"):
         root_fwid = _hex(document["root_fwid"], 64)
         current = root_cdi(root_key, root_fwid)
         cdrs = []
-        for layer in parsed:
+        for position, layer in enumerate(parsed):
+            if position == 0 and layer["fwid"] != root_fwid:
+                raise ValueError(ERROR)
+            if position > 0 and layer["fwid"] == parsed[position - 1]["fwid"]:
+                raise ValueError(ERROR)
             current = layer_cdi(current, layer["fwid"], layer["index"])
             cdrs.append(current)
-        for position in range(1, len(parsed)):
-            if parsed[position]["fwid"] == parsed[position - 1]["fwid"]:
-                raise ValueError(ERROR)
     except (ValueError, TypeError, KeyError):
         return _reject("cdi", "cdi_chain", policy)
     try:
         seen = set()
         for position, layer in enumerate(parsed):
             expected_issuer = root_key if position == 0 else parsed[position - 1]["subject"]
-            if position + 1 < len(parsed) and layer["issuer"] != expected_issuer:
+            if layer["issuer"] != expected_issuer:
+                raise ValueError(ERROR)
+            if layer["subject"] in seen:
                 raise ValueError(ERROR)
             seen.add(layer["subject"])
             if layer["key_usage"] not in KEY_USAGE:
                 raise ValueError(ERROR)
             expected_usage = "sign" if position == len(parsed) - 1 else "certify"
+            if layer["key_usage"] != expected_usage:
+                raise ValueError(ERROR)
             expected = cert_signature(
                 layer["subject"], layer["issuer"], layer["tcb"], cdrs[position]
             )
-            if layer["signature"][:16] != expected[:16]:
+            if layer["signature"] != expected:
                 raise ValueError(ERROR)
     except (ValueError, TypeError, KeyError):
-        return dict(
-            _reject("cert", "cert_chain", policy),
-            layers=list(parsed),
-            tcb_final=parsed[-1]["tcb"],
-        )
+        return _reject("cert", "cert_chain", policy)
     try:
-        previous = 0
-        for layer in parsed:
-            previous = layer["tcb"]
+        running_tcb = parsed[0]["tcb"]
+        for layer in parsed[1:]:
+            if layer["tcb"] < running_tcb:
+                raise ValueError(ERROR)
+            running_tcb = layer["tcb"]
         final_tcb = parsed[-1]["tcb"]
     except (ValueError, TypeError, KeyError):
         return _reject("tcb", "tcb_monotonic", policy)
     try:
-        if policy == "relaxed" and len(parsed) < 2:
+        if policy == "strict" and len(parsed) < 2:
             raise ValueError(ERROR)
     except (ValueError, TypeError, KeyError):
         return _reject("policy", "policy_layers", policy)
